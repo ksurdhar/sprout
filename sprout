@@ -1,0 +1,550 @@
+#!/bin/bash
+# sprout - Branch-centric git worktree manager
+# Think in branches, not directories.
+set -euo pipefail
+
+SPROUT_ROOT="${SPROUT_ROOT:-/Users/kiransurdhar/projects/.sprout}"
+PROJECTS_DIR="${PROJECTS_DIR:-/Users/kiransurdhar/projects}"
+
+# ============================================================================
+# Helper Functions
+# ============================================================================
+
+# Convert branch name to filesystem-safe slug
+branch_to_slug() {
+    echo "$1" | tr '/' '-' | tr -cd '[:alnum:]-_.'
+}
+
+# Get repo name from current working directory
+get_repo_from_cwd() {
+    local cwd="$PWD"
+
+    # Check if we're in a sprout-managed worktree
+    if [[ "$cwd" == "$SPROUT_ROOT/repos/"* ]]; then
+        echo "$cwd" | sed "s|$SPROUT_ROOT/repos/||" | cut -d'/' -f1
+        return 0
+    fi
+
+    # Check if we're in a symlinked repo directory
+    for repo_dir in "$SPROUT_ROOT/repos"/*/; do
+        [[ -d "$repo_dir" ]] || continue
+        local repo_name
+        repo_name=$(basename "$repo_dir")
+        local symlink="$PROJECTS_DIR/$repo_name"
+
+        if [[ -L "$symlink" ]]; then
+            local resolved
+            resolved=$(cd "$symlink" && pwd -P)
+            local current_real
+            current_real=$(cd "$cwd" && pwd -P 2>/dev/null || echo "$cwd")
+
+            if [[ "$current_real" == "$resolved"* ]]; then
+                echo "$repo_name"
+                return 0
+            fi
+        fi
+    done
+
+    # Fallback: try to detect from git
+    local git_root
+    git_root=$(git rev-parse --show-toplevel 2>/dev/null) || {
+        echo "error: Not in a sprout-managed repository" >&2
+        return 1
+    }
+
+    # Check if this git root is inside sprout
+    if [[ "$git_root" == "$SPROUT_ROOT/repos/"* ]]; then
+        echo "$git_root" | sed "s|$SPROUT_ROOT/repos/||" | cut -d'/' -f1
+        return 0
+    fi
+
+    echo "error: Not in a sprout-managed repository" >&2
+    echo "hint: Run 'sprout init' first" >&2
+    return 1
+}
+
+# Get the active branch for a repo from config
+get_active_branch() {
+    local repo=$1
+    local config="$SPROUT_ROOT/repos/$repo/config"
+
+    if [[ ! -f "$config" ]]; then
+        echo "error: Config not found for '$repo'" >&2
+        return 1
+    fi
+
+    jq -r '.active' "$config"
+}
+
+# Set the active branch in config
+set_active_branch() {
+    local repo=$1
+    local branch=$2
+    local config="$SPROUT_ROOT/repos/$repo/config"
+
+    local tmp="${config}.tmp.$$"
+    jq --arg b "$branch" '.active = $b' "$config" > "$tmp"
+    mv "$tmp" "$config"
+}
+
+# Get worktree path for a branch
+worktree_path() {
+    local repo=$1
+    local branch=$2
+    echo "$SPROUT_ROOT/repos/$repo/worktrees/$(branch_to_slug "$branch")"
+}
+
+# Get the original branch name from a worktree
+get_branch_from_worktree() {
+    local wt_path=$1
+    git -C "$wt_path" branch --show-current 2>/dev/null || echo "???"
+}
+
+# Check if worktree is dirty
+is_worktree_dirty() {
+    local wt_path=$1
+    ! git -C "$wt_path" diff --quiet 2>/dev/null || \
+    ! git -C "$wt_path" diff --cached --quiet 2>/dev/null
+}
+
+# ============================================================================
+# Commands
+# ============================================================================
+
+cmd_init() {
+    local repo="${1:-}"
+    local repo_path
+
+    # Determine repo path
+    if [[ -n "$repo" ]]; then
+        repo_path="$PROJECTS_DIR/$repo"
+    else
+        # Try to detect from cwd
+        local git_root
+        git_root=$(git rev-parse --show-toplevel 2>/dev/null) || {
+            echo "error: Not in a git repository"
+            echo "hint: Run 'sprout init <repo-name>' from $PROJECTS_DIR"
+            exit 1
+        }
+        repo_path="$git_root"
+        repo=$(basename "$repo_path")
+    fi
+
+    # Validate
+    if [[ -L "$repo_path" ]]; then
+        echo "error: '$repo' is already initialized (symlink exists)"
+        exit 1
+    fi
+
+    if [[ ! -d "$repo_path/.git" ]]; then
+        echo "error: '$repo_path' is not a git repository"
+        exit 1
+    fi
+
+    # Get current branch
+    local current_branch
+    current_branch=$(git -C "$repo_path" branch --show-current)
+
+    if [[ -z "$current_branch" ]]; then
+        echo "error: Detached HEAD state. Please checkout a branch first."
+        exit 1
+    fi
+
+    local slug
+    slug=$(branch_to_slug "$current_branch")
+    local target="$SPROUT_ROOT/repos/$repo/worktrees/$slug"
+
+    echo "Initializing sprout for '$repo'..."
+    echo "  Current branch: $current_branch"
+
+    # Create directory structure
+    mkdir -p "$SPROUT_ROOT/repos/$repo/worktrees"
+
+    # Move repo to managed location
+    echo "  Moving repo to: $target"
+    mv "$repo_path" "$target"
+
+    # Create symlink
+    ln -s "$target" "$repo_path"
+    echo "  Symlink: $repo_path -> $target"
+
+    # Write config
+    cat > "$SPROUT_ROOT/repos/$repo/config" << EOF
+{
+  "active": "$current_branch",
+  "initialized": "$(date -Iseconds)",
+  "branchMap": {
+    "$slug": "$current_branch"
+  }
+}
+EOF
+
+    echo "Done! You can continue working normally."
+}
+
+cmd_add() {
+    local branch="${1:-}"
+    local create=false
+
+    # Parse flags
+    shift || true
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -c|--create) create=true ;;
+            *) echo "Unknown option: $1"; exit 1 ;;
+        esac
+        shift
+    done
+
+    if [[ -z "$branch" ]]; then
+        echo "Usage: sprout add <branch> [--create]"
+        exit 1
+    fi
+
+    local repo
+    repo=$(get_repo_from_cwd)
+    local slug
+    slug=$(branch_to_slug "$branch")
+    local target
+    target=$(worktree_path "$repo" "$branch")
+
+    # Already exists?
+    if [[ -d "$target" ]]; then
+        echo "Worktree for '$branch' already exists"
+        echo "  Path: $target"
+        exit 0
+    fi
+
+    # Find an existing worktree to run git commands from
+    local git_dir
+    git_dir=$(find "$SPROUT_ROOT/repos/$repo/worktrees" -maxdepth 1 -mindepth 1 -type d | head -1)
+
+    if [[ -z "$git_dir" ]]; then
+        echo "error: No existing worktrees found"
+        exit 1
+    fi
+
+    # Check if branch exists
+    if git -C "$git_dir" show-ref --verify --quiet "refs/heads/$branch" 2>/dev/null; then
+        # Branch exists locally
+        git -C "$git_dir" worktree add "$target" "$branch"
+    elif git -C "$git_dir" show-ref --verify --quiet "refs/remotes/origin/$branch" 2>/dev/null; then
+        # Branch exists on remote
+        git -C "$git_dir" worktree add --track -b "$branch" "$target" "origin/$branch"
+    elif $create; then
+        # Create new branch
+        git -C "$git_dir" worktree add -b "$branch" "$target"
+        echo "Created branch '$branch'"
+    else
+        echo "error: Branch '$branch' not found"
+        echo "hint: Use 'sprout add $branch --create' to create it"
+        exit 1
+    fi
+
+    # Update branchMap in config
+    local config="$SPROUT_ROOT/repos/$repo/config"
+    local tmp="${config}.tmp.$$"
+    jq --arg slug "$slug" --arg branch "$branch" '.branchMap[$slug] = $branch' "$config" > "$tmp"
+    mv "$tmp" "$config"
+
+    echo "Added worktree for '$branch'"
+    echo "  Path: $target"
+    echo "  Switch: sprout use $branch"
+}
+
+cmd_use() {
+    local branch="${1:-}"
+
+    if [[ -z "$branch" ]]; then
+        echo "Usage: sprout use <branch>"
+        exit 1
+    fi
+
+    local repo
+    repo=$(get_repo_from_cwd)
+    local current
+    current=$(get_active_branch "$repo")
+    local slug
+    slug=$(branch_to_slug "$branch")
+    local target
+    target=$(worktree_path "$repo" "$branch")
+    local current_slug
+    current_slug=$(branch_to_slug "$current")
+    local current_path
+    current_path=$(worktree_path "$repo" "$current")
+
+    # Already on this branch?
+    if [[ "$slug" == "$current_slug" ]]; then
+        echo "Already on '$branch'"
+        exit 0
+    fi
+
+    # Check if target worktree exists
+    if [[ ! -d "$target" ]]; then
+        echo "error: No worktree for '$branch'"
+        echo "hint: Run 'sprout add $branch' first"
+        exit 1
+    fi
+
+    # Auto-stash uncommitted changes on current branch
+    if is_worktree_dirty "$current_path"; then
+        local change_count
+        change_count=$(git -C "$current_path" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+        echo "Stashing $change_count uncommitted change(s) on '$current'..."
+        git -C "$current_path" stash push -m "sprout auto-stash: swap from $current to $branch" --quiet
+    fi
+
+    # Update symlink (atomic operation)
+    local symlink="$PROJECTS_DIR/$repo"
+    ln -sfn "$target" "$symlink"
+
+    # Update config
+    set_active_branch "$repo" "$branch"
+
+    # Check if target has stashed changes we can restore
+    local stash_msg="sprout auto-stash: swap from $branch to"
+    local stash_index
+    stash_index=$(git -C "$target" stash list 2>/dev/null | grep -n "$stash_msg" | head -1 | cut -d: -f1)
+
+    if [[ -n "$stash_index" ]]; then
+        local stash_ref="stash@{$((stash_index - 1))}"
+        echo "Restoring stashed changes on '$branch'..."
+        git -C "$target" stash pop "$stash_ref" --quiet 2>/dev/null || {
+            echo "warning: Could not auto-restore stash. Use 'git stash list' to see stashes."
+        }
+    fi
+
+    echo "Switched to '$branch'"
+}
+
+cmd_ls() {
+    local json=false
+    [[ "${1:-}" == "--json" ]] && json=true
+
+    local repo
+    repo=$(get_repo_from_cwd)
+    local active
+    active=$(get_active_branch "$repo")
+    local active_slug
+    active_slug=$(branch_to_slug "$active")
+    local worktrees_dir="$SPROUT_ROOT/repos/$repo/worktrees"
+
+    if $json; then
+        echo "{"
+        echo "  \"repo\": \"$repo\","
+        echo "  \"active\": \"$active\","
+        echo "  \"worktrees\": ["
+
+        local first=true
+        for wt in "$worktrees_dir"/*/; do
+            [[ -d "$wt" ]] || continue
+            local wt_slug
+            wt_slug=$(basename "$wt")
+            local branch
+            branch=$(get_branch_from_worktree "$wt")
+            local is_active=$([[ "$wt_slug" == "$active_slug" ]] && echo "true" || echo "false")
+            local is_dirty=$(is_worktree_dirty "$wt" && echo "true" || echo "false")
+
+            $first || echo ","
+            first=false
+            printf '    {"branch": "%s", "path": "%s", "active": %s, "dirty": %s}' \
+                "$branch" "$wt" "$is_active" "$is_dirty"
+        done
+
+        echo ""
+        echo "  ]"
+        echo "}"
+    else
+        echo "Worktrees for $repo:"
+        echo ""
+
+        for wt in "$worktrees_dir"/*/; do
+            [[ -d "$wt" ]] || continue
+            local wt_slug
+            wt_slug=$(basename "$wt")
+            local branch
+            branch=$(get_branch_from_worktree "$wt")
+            local marker=$([[ "$wt_slug" == "$active_slug" ]] && echo "*" || echo " ")
+            local status
+            if is_worktree_dirty "$wt"; then
+                local count
+                count=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+                status="[dirty: $count files]"
+            else
+                status="[clean]"
+            fi
+
+            printf "%s %-25s %s\n" "$marker" "$branch" "$status"
+        done
+    fi
+}
+
+cmd_where() {
+    local json=false
+    [[ "${1:-}" == "--json" ]] && json=true
+
+    local repo
+    repo=$(get_repo_from_cwd)
+    local active
+    active=$(get_active_branch "$repo")
+    local path
+    path=$(worktree_path "$repo" "$active")
+
+    if $json; then
+        printf '{"branch": "%s", "repo": "%s", "path": "%s"}\n' "$active" "$repo" "$path"
+    else
+        echo "$active"
+    fi
+}
+
+cmd_exec() {
+    local branch="${1:-}"
+
+    if [[ -z "$branch" ]]; then
+        echo "Usage: sprout exec <branch> -- <command...>"
+        exit 1
+    fi
+
+    shift
+    [[ "${1:-}" == "--" ]] && shift
+
+    if [[ $# -eq 0 ]]; then
+        echo "Usage: sprout exec <branch> -- <command...>"
+        exit 1
+    fi
+
+    local repo
+    repo=$(get_repo_from_cwd)
+    local target
+    target=$(worktree_path "$repo" "$branch")
+
+    if [[ ! -d "$target" ]]; then
+        echo "error: No worktree for '$branch'"
+        echo "hint: Run 'sprout add $branch' first"
+        exit 1
+    fi
+
+    (cd "$target" && "$@")
+}
+
+cmd_rm() {
+    local branch="${1:-}"
+    local force=false
+
+    # Parse flags
+    if [[ "${2:-}" == "-f" || "${2:-}" == "--force" ]]; then
+        force=true
+    fi
+
+    if [[ -z "$branch" ]]; then
+        echo "Usage: sprout rm <branch> [--force]"
+        exit 1
+    fi
+
+    local repo
+    repo=$(get_repo_from_cwd)
+    local active
+    active=$(get_active_branch "$repo")
+    local slug
+    slug=$(branch_to_slug "$branch")
+    local active_slug
+    active_slug=$(branch_to_slug "$active")
+    local target
+    target=$(worktree_path "$repo" "$branch")
+
+    # Cannot remove active branch
+    if [[ "$slug" == "$active_slug" ]]; then
+        echo "error: Cannot remove active worktree"
+        echo "hint: Switch to another branch first with 'sprout use <branch>'"
+        exit 1
+    fi
+
+    # Check if worktree exists
+    if [[ ! -d "$target" ]]; then
+        echo "error: No worktree for '$branch'"
+        exit 1
+    fi
+
+    # Check for uncommitted changes
+    if ! $force && is_worktree_dirty "$target"; then
+        echo "error: '$branch' has uncommitted changes"
+        echo "hint: Use --force to remove anyway, or commit/stash first"
+        exit 1
+    fi
+
+    # Remove worktree
+    if $force; then
+        git -C "$target" worktree remove "$target" --force 2>/dev/null || rm -rf "$target"
+    else
+        git worktree remove "$target"
+    fi
+
+    # Update branchMap
+    local config="$SPROUT_ROOT/repos/$repo/config"
+    local tmp="${config}.tmp.$$"
+    jq --arg slug "$slug" 'del(.branchMap[$slug])' "$config" > "$tmp"
+    mv "$tmp" "$config"
+
+    echo "Removed worktree for '$branch'"
+}
+
+cmd_help() {
+    cat << 'EOF'
+sprout - Branch-centric git worktree manager
+
+Think in branches, not directories. Your repo path stays the same,
+sprout swaps which branch is "active" via symlinks.
+
+Usage: sprout <command> [options]
+
+Commands:
+  init [repo]           Initialize repo for sprout management
+  add <branch> [-c]     Add worktree for branch (-c creates branch)
+  use <branch>          Swap to branch (auto-stashes uncommitted changes)
+  ls [--json]           List all worktrees
+  where [--json]        Show current active branch
+  exec <branch> -- cmd  Run command in a branch's worktree
+  rm <branch> [-f]      Remove a worktree
+
+Examples:
+  sprout init                    # Initialize current repo
+  sprout add feature/auth        # Add worktree for existing branch
+  sprout add feature/new -c      # Create new branch + worktree
+  sprout use feature/auth        # Swap to feature/auth
+  sprout use main                # Swap back to main
+  sprout exec main -- npm test   # Run tests on main without switching
+  sprout ls --json               # List worktrees as JSON
+
+How it works:
+  After 'sprout init', your repo becomes a symlink:
+    /projects/myrepo -> /projects/.sprout/repos/myrepo/worktrees/main
+
+  When you 'sprout use feature', the symlink updates:
+    /projects/myrepo -> /projects/.sprout/repos/myrepo/worktrees/feature
+
+  Your editor sees the change instantly. Uncommitted changes are
+  auto-stashed when swapping branches.
+EOF
+}
+
+# ============================================================================
+# Main
+# ============================================================================
+
+case "${1:-help}" in
+    init)   shift; cmd_init "$@" ;;
+    add)    shift; cmd_add "$@" ;;
+    use)    shift; cmd_use "$@" ;;
+    ls)     shift; cmd_ls "$@" ;;
+    where)  shift; cmd_where "$@" ;;
+    exec)   shift; cmd_exec "$@" ;;
+    rm)     shift; cmd_rm "$@" ;;
+    help|--help|-h)
+        cmd_help
+        ;;
+    *)
+        echo "Unknown command: $1"
+        echo "Run 'sprout help' for usage"
+        exit 1
+        ;;
+esac
